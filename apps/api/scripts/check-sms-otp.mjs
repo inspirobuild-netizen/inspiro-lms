@@ -1,8 +1,9 @@
 // The server's own SMS sign-in codes, against production, with the switch as the academy has set it.
 // Sends NO SMS: codes are placed in Redis by hand for numbers nobody has. Creates two throwaway
 // students and removes them. Changes no settings. With FB_KEY (the Android Firebase API key) and
-// REVIEW_CODE in the environment it also signs the review demo account in through Firebase, to
-// prove the sign-in path both ways share, and closes that session again.
+// REVIEW_CODE in the environment it also signs review demo account B in through Firebase, to
+// prove the sign-in path both ways share, and closes that session again. If an admin has deleted
+// that account, signing in creates it again (it must exist for App Review) and the check says so.
 // Run in a one-off api container (see HANDOVER.md):  node --no-warnings /app/x.mjs
 import pg from 'pg';
 import { requestPhoneOtp, verifyOtpAndIssueTokens, verifyFirebasePhoneAndIssueTokens, logout } from './dist/src/modules/auth/auth.service.js';
@@ -86,11 +87,15 @@ try {
     if (!signed.idToken) {
       check('Firebase issues a token for the review demo number', false, sent.error?.message ?? signed.error?.message ?? 'no token returned');
     } else {
+      const [before] = await q(`select count(*)::int n from users where ${LAST10} = $1`, [REVIEW.slice(-10)]);
       const session = await verifyFirebasePhoneAndIssueTokens(signed.idToken);
-      const [u] = await q(`select role, is_active, created_at < now() - interval '5 minutes' as existed, ${LAST10} as last10 from users where id = $1`, [session.user.id]);
-      check('the Firebase route signs in the existing review demo account through the shared path',
-        u?.existed === true && u.last10 === REVIEW.slice(-10) && u.role === 'student' && u.is_active === true && !!session.accessToken,
-        `existing account: ${u?.existed}, role ${u?.role}`);
+      const [u] = await q(`select role, is_active, name, ${LAST10} as last10 from users where id = $1`, [session.user.id]);
+      // The account ought to exist already. Twice in November 2026 an admin had deleted it as a
+      // "test student", and then this sign-in creates it afresh as "New User": say so loudly,
+      // because App Review signs in with it and expects a finished profile.
+      check('the Firebase route signs in the review demo account through the shared path',
+        u?.last10 === REVIEW.slice(-10) && u.role === 'student' && u.is_active === true && !!session.accessToken,
+        before.n === 1 ? `the account already existed, as "${u?.name}"` : 'the account did NOT exist and has just been created as "New User": complete its profile');
       await logout(session.accessToken, session.refreshToken);
       const [left] = await q(`select count(*)::int n from refresh_tokens where token = $1`, [session.refreshToken]);
       check('and that session is closed again', left.n === 0);

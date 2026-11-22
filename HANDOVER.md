@@ -1,4 +1,4 @@
-# Handover — state as of 2026-11-20
+# Handover — state as of 2026-11-22
 
 Snapshot for continuing development on another machine (moving from the
 Windows PC to a Mac). Permanent facts live in `CLAUDE.md`; this file is
@@ -95,7 +95,13 @@ removes it): `e2e-student-journey.mjs` (33 checks), `e2e-crm-fees.mjs`
 segments, refused tokens), `check-one-attempt.mjs` (11), `check-staff-roles.mjs`
 (18: several roles, mentor-only instructors, staff delete),
 `check-ai-limit.mjs` (9: daily AI limit, current-affairs status; one real AI
-call unless `--no-ai`).
+call unless `--no-ai`), `check-sms-otp.mjs` (13: the server's own sign-in
+codes, sends no SMS; give it `FB_KEY` and `REVIEW_CODE` to include a Firebase
+sign-in of review demo account B).
+
+One check runs on a development machine instead, and sends no SMS either:
+`node apps/api/scripts/check-firebase-otp.mjs` asks Firebase whether it would
+send a sign-in code to a real number today.
 
 The AI service deploys the same way: copy the changed files under
 `apps/ai/`, then `build ai` and `up -d --no-deps ai`. Its tests run locally
@@ -231,17 +237,76 @@ AI answer limit, current affairs "Daily fetch" card).
 - Schema changes are applied by hand from `apps/api/drizzle/manual/` (see
   Gotchas).
 
+## Shipped 22 Nov: OTP restored; sign-in codes from our own server (switched off)
+
+**OTP for real numbers works again since 22 Nov 05:44 UTC.** It had been
+down since about 16 Nov. The project's billing account was a 90-day Google
+Cloud free trial; Google closed it when the trial ended, the project fell
+back to the Spark plan, and Firebase refused every real number
+(`BILLING_NOT_ENABLED`). The review demo numbers work without billing, so
+the simulator, CI and App Review all kept passing while no student could
+sign in. The project is on Blaze again through a new billing account owned
+by `bizence.role@gmail.com`, with a monthly budget alert of Rs 2,000. **That
+account is a free trial too** (see Open items).
+
+**What an OTP costs.** Firebase does not bill the first ten SMS a day; after
+that an SMS to India is $0.07, about Rs 6.67 plus GST. Indian providers
+charge Rs 0.16 to 0.25, plus a DLT registration of about Rs 5,900 a year. At
+today's use (under ten sign-ins a day) Firebase is free and the cheapest;
+past about a dozen a day it is not.
+
+**The server can now send the codes itself**, through the SMS provider in
+`lib/sms.ts` (MSG91, chosen over 2Factor: already built, consistent
+documentation, fallback channels; 2Factor is a little cheaper per SMS). API
+live from commit c6572f9 (restarted 05:57 UTC). It is switched off, so
+nothing changes for anyone until it is turned on.
+
+- `POST /auth/send-otp` answers how a number is to be verified:
+  `{method: "firebase"}` (verify on the device, as before) or
+  `{method: "sms", resendAfter}` (the server has sent a code, which goes to
+  `/auth/verify-otp`). Settings `smsOtpEnabled` (default off) and
+  `smsOtpDailyCap` (default 300).
+- It answers "firebase" whenever it cannot or should not send: the switch is
+  off, the settings cannot be read, the provider fails or takes more than ten
+  seconds, the daily cap is reached, or one number has had five codes that
+  day. Only a second request inside a minute is refused (429
+  `OTP_RATE_LIMITED`). A number is never locked out for the day, or anyone
+  could lock a student out by knowing their number.
+- Codes come from `crypto.randomInt`, are compared in constant time, work
+  once, and die after five wrong guesses. Both ways of proving a number end
+  in one `signInVerifiedPhone`, so an account stored as ten bare digits is
+  found rather than duplicated.
+- The app half (asks the server first; the review numbers and any server
+  trouble go straight to Firebase) is on `main` and ships with the next
+  release. **It has not run on a phone or simulator yet: test sign-in on a
+  device before that release.** A build with it must never meet a server
+  from before 22 Nov, which locked a number for a minute when asked.
+- To turn it on: finish the DLT registration (entity, sender ID, and an OTP
+  template with the code variable), set the template's id as
+  `MSG91_TEMPLATE_ID` in `.env.production`, recreate the API container, then
+  `PATCH /admin/settings` with `{"key": "smsOtpEnabled", "value": true}` as
+  an admin. There is no admin screen for the switch yet.
+- Check: `scripts/check-sms-otp.mjs`, 13 against production.
+
+**Review demo account B had been deleted again.** An admin permanently
+deleted "Guest Aspirant" (7000000002) on 17 Nov and again on 20 Nov, taking
+it for a test student. Signing in creates it afresh as "New User", which
+sends the reviewer to the profile step. It was re-created and named again on
+22 Nov. Nothing stops the next deletion.
+
 ## Open items
 
-- **OTP sign-in is down for real phone numbers (found 19 Nov).** The Firebase
-  project `inspiro-b394e` is back on the free Spark plan, so Firebase refuses
-  to send SMS (`BILLING_NOT_ENABLED`); the App Review test numbers still
-  work, which is why every automated check passes. The billing account "My
-  Billing Account" belongs to `inspiro.build@gmail.com`: reactivate it at
-  console.cloud.google.com/billing, or upgrade to Blaze from the Firebase
-  console as `bizence.role@gmail.com`. Probe: `accounts:sendVerificationCode`
-  with the Android API key for a real number should answer
-  `MISSING_CLIENT_IDENTIFIER`, not `BILLING_NOT_ENABLED`.
+- **The Firebase billing account is a free trial that ends 21 Feb 2027.**
+  Unless someone clicks Upgrade before then (Firebase console, project
+  overview, "Billing Plan"), the account closes and OTP stops again, exactly
+  as on 16 Nov. Upgrading keeps the remaining credit.
+- **A real phone has not signed in since OTP came back.** The Firebase check
+  proves the server side only.
+- **DLT registration for MSG91 is not done**, so the server's own SMS codes
+  cannot be switched on. It needs PAN and a business proof.
+- **The review demo accounts can be deleted from the admin panel** like any
+  student (see above). Until they are protected, check before every store
+  submission that both still exist with their names.
 - **Groq is on the free tier**: 8,000 tokens a minute and 1,000 requests a
   day per model. That is roughly two or three AI doubts a minute. Enough for
   today's use (three doubts in sixteen days); move to the Dev tier before
@@ -278,6 +343,14 @@ AI answer limit, current affairs "Daily fetch" card).
 
 ## Gotchas worth not relearning
 
+- **Firebase rate-limits repeated OTP requests for one number**, and answers
+  `TOO_MANY_ATTEMPTS_TRY_LATER` before it gets to the billing answer. A probe
+  that asked about the same made-up number every two minutes looked like a
+  change of state after an hour. Use a different number each time and ask no
+  more than every ten minutes; `check-firebase-otp.mjs` does.
+- A Google Cloud free trial closes its billing account after 90 days unless
+  it was upgraded to a paid account, and a Firebase project on a closed
+  account silently drops to Spark. Nothing warns the app.
 - **Pushing from the Mac needs no token.** Since 20 Nov the Mac's GitHub
   login `uvais-kodix` is a collaborator with write access, so plain
   `git push origin main` works. The Mac's other GitHub logins still cannot
