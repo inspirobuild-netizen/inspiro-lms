@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { eq, sql, inArray } from 'drizzle-orm';
 import { db } from '../../lib/db.js';
 import { verifyFirebasePhoneToken } from '../../lib/firebase-auth.js';
@@ -9,6 +9,8 @@ import { verifyPassword, hashPassword } from '../../lib/password.js';
 import { sendEmail, passwordResetEmail } from '../../lib/mailer.js';
 import { getStaffRoleIds, getStaffPermissions } from '../../lib/permissions.js';
 import { logger } from '../../lib/logger.js';
+import { istDay } from '../../lib/ist.js';
+import { getSettings } from '../settings/settings.service.js';
 import { users, refreshTokens, staffRoles } from '../../../drizzle/schema.js';
 
 const OTP_RATE_LIMIT_TTL = 60; // 1 resend per minute
@@ -39,8 +41,27 @@ async function clearLoginFails(email: string): Promise<void> {
 }
 const REFRESH_TOKEN_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000;
 
+// ── Sign-in codes sent by SMS from this server ──────────────────────────────
+// The app asks POST /send-otp how to verify a number. While the smsOtpEnabled
+// setting is off (the default) the answer is always "firebase" and nothing
+// below sends anything. Once it is on, the server sends the code through the
+// SMS provider in lib/sms.ts, which costs a small fraction of a Firebase SMS,
+// and still answers "firebase" whenever it cannot or should not send: a
+// provider outage, an empty balance or a flood of requests must never be what
+// locks a student out.
+const OTP_MAX_PER_PHONE_PER_DAY = 5;
+const OTP_MAX_WRONG_ATTEMPTS = 5;
+const OTP_PROVIDER_TIMEOUT_MS = 10_000;
+// Day counters carry their IST date in the key. The expiry only has to outlive
+// that day, so Redis clears them away by itself.
+const OTP_DAY_COUNTER_TTL = 2 * 24 * 60 * 60;
+
+export type OtpDelivery = { method: 'sms'; resendAfter: number } | { method: 'firebase' };
+
 function generateOtp(): string {
-  return Math.floor(100_000 + Math.random() * 900_000).toString();
+  // randomInt is uniform and unpredictable. Math.random is neither, and this
+  // code is all that stands between a phone number and its account.
+  return randomInt(100_000, 1_000_000).toString();
 }
 
 function otpKey(phone: string): string {
@@ -51,73 +72,167 @@ function otpRateLimitKey(phone: string): string {
   return `otp_rate:${phone}`;
 }
 
+function otpWrongKey(phone: string): string {
+  return `otp_wrong:${phone}`;
+}
+
+function otpPhoneDayKey(phone: string, day: string): string {
+  return `otp_day:${day}:${phone}`;
+}
+
+function otpGlobalDayKey(day: string): string {
+  return `otp_sent:${day}`;
+}
+
+function otpRateLimited(message: string, retryAfter: number): Error {
+  return Object.assign(new Error(message), { statusCode: 429, code: 'OTP_RATE_LIMITED', retryAfter });
+}
+
+function invalidOtp(): Error {
+  return Object.assign(new Error('Invalid or expired OTP'), { statusCode: 401, code: 'INVALID_OTP' });
+}
+
+/**
+ * Whether the server sends codes itself today, and how many at most.
+ *
+ * A settings read that fails must not take sign-in down with it. The answer
+ * is then "no", which is exactly how the app behaved before the switch existed.
+ */
+async function smsOtpPolicy(): Promise<{ enabled: boolean; dailyCap: number }> {
+  try {
+    const settings = await getSettings();
+    return { enabled: settings.smsOtpEnabled, dailyCap: settings.smsOtpDailyCap };
+  } catch (err) {
+    logger.warn({ reason: err instanceof Error ? err.message : 'unknown' }, 'Could not read the SMS OTP settings, handing sign-in to Firebase');
+    return { enabled: false, dailyCap: 0 };
+  }
+}
+
+/** Turns a provider that never answers into an ordinary failure. */
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('SMS provider did not answer in time')), ms);
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
 // ── Send OTP ──────────────────────────────────────────────────────────────────
-export async function initiateSendOtp(phone: string): Promise<{ resendAfter: number }> {
-  const rateLimitKey = otpRateLimitKey(phone);
-  const limited = await redis.get(rateLimitKey);
-  if (limited) {
-    const ttl = await redis.ttl(rateLimitKey);
-    throw Object.assign(new Error('Please wait before requesting another OTP'), {
-      statusCode: 429,
-      code: 'OTP_RATE_LIMITED',
-      retryAfter: ttl,
-    });
+/**
+ * Decides how this number gets verified and, when it is by SMS, sends the code.
+ *
+ * Throws OTP_RATE_LIMITED (429) only for a second request inside the same
+ * minute. Every other reason not to send resolves to "firebase", never to an
+ * error.
+ */
+export async function requestPhoneOtp(phone: string): Promise<OtpDelivery> {
+  const policy = await smsOtpPolicy();
+  if (!policy.enabled) return { method: 'firebase' };
+
+  const day = istDay();
+  const phoneDayKey = otpPhoneDayKey(phone, day);
+  const globalDayKey = otpGlobalDayKey(day);
+
+  // One number gets a handful of our codes a day. More than that is somebody
+  // guessing, or using us to pester the number's owner. It is not refused:
+  // whoever asked five times need not be the owner, and refusing would let
+  // anyone lock a student out for the day just by knowing their number.
+  // Firebase takes over for that number instead, and sends nothing unless the
+  // request comes from a genuine copy of the app.
+  const sentToPhone = Number(await redis.get(phoneDayKey)) || 0;
+  if (sentToPhone >= OTP_MAX_PER_PHONE_PER_DAY) {
+    logger.warn({ limit: OTP_MAX_PER_PHONE_PER_DAY }, 'SMS OTP daily limit reached for one number, handing its sign-in to Firebase');
+    return { method: 'firebase' };
   }
 
+  // The whole academy has a daily ceiling too. Past it Firebase takes over:
+  // its requests are tied to a genuine copy of the app, ours are only
+  // rate limited, so a flood stops costing us anything.
+  const sentToday = Number(await redis.get(globalDayKey)) || 0;
+  if (sentToday >= policy.dailyCap) {
+    logger.warn({ sentToday, dailyCap: policy.dailyCap }, 'SMS OTP daily cap reached, handing sign-in to Firebase');
+    return { method: 'firebase' };
+  }
+
+  // One code a minute per number. NX makes taking the lock a single step, so
+  // two requests arriving together cannot both send.
+  const rateLimitKey = otpRateLimitKey(phone);
+  const locked = await redis.set(rateLimitKey, '1', 'EX', OTP_RATE_LIMIT_TTL, 'NX');
+  if (!locked) {
+    const ttl = await redis.ttl(rateLimitKey);
+    throw otpRateLimited('Please wait before requesting another OTP', ttl > 0 ? ttl : OTP_RATE_LIMIT_TTL);
+  }
+
+  // A new code starts with a clean slate of wrong guesses.
   const otp = generateOtp();
-  const pipeline = redis.pipeline();
-  pipeline.set(otpKey(phone), otp, 'EX', OTP_TTL);
-  pipeline.set(rateLimitKey, '1', 'EX', OTP_RATE_LIMIT_TTL);
-  await pipeline.exec();
+  await redis.pipeline().set(otpKey(phone), otp, 'EX', OTP_TTL).del(otpWrongKey(phone)).exec();
 
-  await dispatchSms(phone, otp);
+  try {
+    await withTimeout(dispatchSms(phone, otp), OTP_PROVIDER_TIMEOUT_MS);
+  } catch (err) {
+    // Nothing reached the phone, so leave nothing behind: no code that can
+    // never be typed, no lock that would make the user wait, nothing counted.
+    // Only the message is logged; the error itself may carry request details.
+    await redis.del(otpKey(phone), rateLimitKey);
+    logger.error({ reason: err instanceof Error ? err.message : 'unknown' }, 'SMS OTP provider failed, handing sign-in to Firebase');
+    return { method: 'firebase' };
+  }
 
-  return { resendAfter: OTP_RATE_LIMIT_TTL };
+  await redis
+    .pipeline()
+    .incr(phoneDayKey)
+    .expire(phoneDayKey, OTP_DAY_COUNTER_TTL)
+    .incr(globalDayKey)
+    .expire(globalDayKey, OTP_DAY_COUNTER_TTL)
+    .exec();
+
+  return { method: 'sms', resendAfter: OTP_RATE_LIMIT_TTL };
 }
 
 // ── Verify OTP & issue tokens ─────────────────────────────────────────────────
-export async function verifyOtpAndIssueTokens(phone: string, otp: string) {
-  const stored = await redis.get(otpKey(phone));
-
-  if (!stored || stored !== otp) {
-    throw Object.assign(new Error('Invalid or expired OTP'), {
-      statusCode: 401,
-      code: 'INVALID_OTP',
-    });
-  }
-
-  // Invalidate OTP immediately (single-use)
-  await redis.del(otpKey(phone));
-
-  // Upsert user — create on first login
-  let [user] = await db
-    .select()
-    .from(users)
-    .where(eq(users.phone, phone))
-    .limit(1);
-
-  if (!user) {
-    [user] = await db
-      .insert(users)
-      .values({ phone, name: 'New User', role: 'student' })
-      .returning();
-  }
-
-  if (!user!.isActive) {
-    throw Object.assign(new Error('Your account has been suspended'), {
-      statusCode: 403,
-      code: 'ACCOUNT_SUSPENDED',
-    });
-  }
-
-  return issueTokenPair(user!);
+function sameCode(expected: string, given: string): boolean {
+  const a = Buffer.from(expected);
+  const b = Buffer.from(given);
+  // timingSafeEqual throws on unequal lengths, and the length is no secret.
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-// ── Firebase phone sign-in ────────────────────────────────────────────────────
+export async function verifyOtpAndIssueTokens(phone: string, otp: string) {
+  const key = otpKey(phone);
+  const stored = await redis.get(key);
+  if (!stored) throw invalidOtp();
+
+  if (!sameCode(stored, otp)) {
+    // Six digits is a million possibilities, which is nothing to a script.
+    // A code survives only a few wrong guesses, then it has to be requested
+    // again, and requesting is rate limited.
+    const wrongKey = otpWrongKey(phone);
+    const wrong = await redis.incr(wrongKey);
+    if (wrong === 1) await redis.expire(wrongKey, OTP_TTL);
+    if (wrong >= OTP_MAX_WRONG_ATTEMPTS) {
+      await redis.del(key, wrongKey);
+      throw Object.assign(new Error('Too many wrong codes. Please request a new one.'), {
+        statusCode: 429,
+        code: 'OTP_ATTEMPTS_EXCEEDED',
+      });
+    }
+    throw invalidOtp();
+  }
+
+  // Single use. DEL reports how many keys it removed, so of two requests
+  // racing with the same correct code only one gets past this line.
+  const consumed = await redis.del(key);
+  await redis.del(otpWrongKey(phone));
+  if (consumed === 0) throw invalidOtp();
+
+  return signInVerifiedPhone(phone);
+}
+
+// ── Signing in a verified phone number ───────────────────────────────────────
 /**
- * Finds the account behind a Firebase-verified number.
+ * Finds the account behind a verified number, whichever way it was verified.
  *
- * Firebase always returns E.164 (+919876543210), but users.phone was filled
+ * A verified number is always E.164 (+919876543210), but users.phone was filled
  * in long before any format was enforced and production holds a mix: some
  * rows are E.164, some are bare ten digits, a couple are neither. An exact
  * match would hand a student who signed up months ago a brand-new empty
@@ -158,22 +273,18 @@ async function findUserByVerifiedPhone(phoneE164: string) {
 }
 
 /**
- * Exchanges a Firebase phone-auth ID token for our own token pair.
- *
- * Deliberately mirrors verifyOtpAndIssueTokens: Firebase replaces only the
- * "prove this phone belongs to you" step. First-login creation, the
- * suspension check and token issuance are identical, so app leads, lead
- * matching and admissions continue to key on phone exactly as before.
+ * Signs in whoever owns a number that has just been proved, by our own SMS
+ * code or by Firebase. Both ways end here on purpose: first-login creation,
+ * the suspension check and token issuance are identical, so app leads, lead
+ * matching and admissions key on phone the same way whichever one was used.
  */
-export async function verifyFirebasePhoneAndIssueTokens(idToken: string) {
-  const { phone } = await verifyFirebasePhoneToken(idToken);
-
-  let user = await findUserByVerifiedPhone(phone);
+async function signInVerifiedPhone(phoneE164: string) {
+  let user = await findUserByVerifiedPhone(phoneE164);
 
   if (!user) {
     [user] = await db
       .insert(users)
-      .values({ phone, name: 'New User', role: 'student' })
+      .values({ phone: phoneE164, name: 'New User', role: 'student' })
       .returning();
   }
 
@@ -185,6 +296,16 @@ export async function verifyFirebasePhoneAndIssueTokens(idToken: string) {
   }
 
   return issueTokenPair(user!);
+}
+
+// ── Firebase phone sign-in ────────────────────────────────────────────────────
+/**
+ * Exchanges a Firebase phone-auth ID token for our own token pair. Firebase
+ * replaces only the "prove this phone belongs to you" step.
+ */
+export async function verifyFirebasePhoneAndIssueTokens(idToken: string) {
+  const { phone } = await verifyFirebasePhoneToken(idToken);
+  return signInVerifiedPhone(phone);
 }
 
 // ── Email + password login ────────────────────────────────────────────────────

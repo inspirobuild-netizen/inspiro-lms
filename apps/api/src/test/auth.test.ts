@@ -34,12 +34,14 @@ describe('POST /api/v1/auth/send-otp', () => {
   });
 
   it('accepts a correctly formatted phone', async () => {
-    // Schema requires +91XXXXXXXXXX. Without Twilio configured the send may
-    // fail downstream, but it must pass validation (never 400).
-    const { status } = await inject<{ success: boolean }>(
+    // Schema requires +91XXXXXXXXXX. There is no database in this suite to
+    // read the SMS switch from, and that must mean "use Firebase", never an
+    // error: a settings hiccup cannot be what stops a student signing in.
+    const { status, body } = await inject<{ success: boolean; data: { method: string } }>(
       app, 'POST', '/api/v1/auth/send-otp', { body: { phone: '+919876543210' } },
     );
-    expect(status).not.toBe(400);
+    expect(status).toBe(200);
+    expect(body.data.method).toBe('firebase');
   });
 });
 

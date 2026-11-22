@@ -4,8 +4,10 @@ export async function sendOtp(phone: string, otp: string): Promise<void> {
   const provider = process.env['SMS_PROVIDER'] ?? 'msg91';
 
   if (process.env['NODE_ENV'] !== 'production') {
-    // Dev: log OTP to console instead of sending
-    logger.info({ phone, otp }, 'DEV MODE — OTP (would send via SMS)');
+    // Dev: log the OTP to the console instead of sending. Only the last four
+    // digits of the number: enough to tell two test phones apart, and a full
+    // number never belongs in a log, development ones included.
+    logger.info({ phoneLast4: phone.slice(-4), otp }, 'DEV MODE — OTP (would send via SMS)');
     return;
   }
 

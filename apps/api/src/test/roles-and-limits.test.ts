@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { mergePermissions } from '../lib/permissions.js';
-import { startOfIstDay } from '../lib/ist.js';
+import { istDay, startOfIstDay } from '../lib/ist.js';
 import { newsSource, withinBudget } from '../modules/doubts/doubts.service.js';
 import { SETTING_DEFAULTS, SETTING_SCHEMAS } from '../modules/settings/settings.service.js';
 import { createStaffSchema, updateStaffSchema } from '../modules/staff/staff.schema.js';
@@ -48,6 +48,14 @@ describe('startOfIstDay', () => {
   });
 });
 
+describe('istDay', () => {
+  it('names the Indian calendar day, which is ahead of UTC for most of the evening', () => {
+    expect(istDay(new Date('2026-11-20T05:30:00Z'))).toBe('2026-11-20');
+    expect(istDay(new Date('2026-11-20T18:29:59Z'))).toBe('2026-11-20');
+    expect(istDay(new Date('2026-11-20T18:30:00Z'))).toBe('2026-11-21');
+  });
+});
+
 describe('doubt context', () => {
   it('titles a news item with its IST date, inside the 200-character limit', () => {
     // 19:00 UTC on the 11th is already the 12th in India.
@@ -77,5 +85,16 @@ describe('settings', () => {
   it('keeps the switches boolean', () => {
     expect(SETTING_SCHEMAS.aiDoubtsEnabled.safeParse(false).success).toBe(true);
     expect(SETTING_SCHEMAS.aiDoubtsEnabled.safeParse(1).success).toBe(false);
+  });
+
+  it('leaves SMS sign-in codes off until someone turns them on, capped at 300 a day', () => {
+    expect(SETTING_DEFAULTS.smsOtpEnabled).toBe(false);
+    expect(SETTING_SCHEMAS.smsOtpEnabled.safeParse(true).success).toBe(true);
+    expect(SETTING_SCHEMAS.smsOtpEnabled.safeParse('true').success).toBe(false);
+
+    expect(SETTING_DEFAULTS.smsOtpDailyCap).toBe(300);
+    const cap = SETTING_SCHEMAS.smsOtpDailyCap;
+    expect(cap.safeParse(1).success && cap.safeParse(100_000).success).toBe(true);
+    for (const bad of [0, 100_001, 2.5, '300', true]) expect(cap.safeParse(bad).success).toBe(false);
   });
 });

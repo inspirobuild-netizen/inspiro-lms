@@ -7,3 +7,8 @@ export function startOfIstDay(now: Date = new Date()): Date {
   const ist = new Date(now.getTime() + IST_OFFSET_MS);
   return new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - IST_OFFSET_MS);
 }
+
+/** The IST calendar day containing [now], as YYYY-MM-DD: a key for per-day counters. */
+export function istDay(now: Date = new Date()): string {
+  return new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+}

@@ -8,7 +8,7 @@ import {
   resetPasswordSchema,
 } from './auth.schema.js';
 import {
-  initiateSendOtp,
+  requestPhoneOtp,
   verifyOtpAndIssueTokens,
   verifyFirebasePhoneAndIssueTokens,
   loginWithPassword,
@@ -27,8 +27,21 @@ const COOKIE_OPTS = {
   maxAge: 30 * 24 * 60 * 60, // 30 days in seconds
 };
 
+/** One number asking for codes too often: thrown by requestPhoneOtp with the wait in seconds. */
+function isOtpRateLimit(err: unknown): err is Error & { retryAfter: number } {
+  return (
+    err instanceof Error &&
+    (err as { code?: unknown }).code === 'OTP_RATE_LIMITED' &&
+    typeof (err as { retryAfter?: unknown }).retryAfter === 'number'
+  );
+}
+
 export default async function authRoutes(app: FastifyInstance) {
   // ── POST /send-otp ──────────────────────────────────────────────────────────
+  // The app asks here first how a number is to be verified. "sms": we have
+  // sent a code, and it comes back to /verify-otp. "firebase": verify on the
+  // device with Firebase and exchange the result at /phone/firebase. Which one
+  // is the academy's choice (the smsOtpEnabled setting), not the app's.
   app.post('/send-otp', {
     config: {
       rateLimit: { max: 10, timeWindow: '1m' },
@@ -51,8 +64,27 @@ export default async function authRoutes(app: FastifyInstance) {
       });
     }
 
-    const result = await initiateSendOtp(parsed.data.phone);
-    return reply.send({ success: true, data: { message: 'OTP sent', resendAfter: result.resendAfter } });
+    try {
+      const delivery = await requestPhoneOtp(parsed.data.phone);
+      return reply.send({
+        success: true,
+        data:
+          delivery.method === 'sms'
+            ? { method: delivery.method, resendAfter: delivery.resendAfter, message: 'OTP sent' }
+            : { method: delivery.method, message: 'Verify this number on the device' },
+      });
+    } catch (err) {
+      // The shared error handler sends code and message only. A client has to
+      // know how long to wait, so this one error is answered here.
+      if (!isOtpRateLimit(err)) throw err;
+      return reply
+        .status(429)
+        .header('Retry-After', String(err.retryAfter))
+        .send({
+          success: false,
+          error: { code: 'OTP_RATE_LIMITED', message: err.message, details: { retryAfter: err.retryAfter } },
+        });
+    }
   });
 
   // ── POST /verify-otp ────────────────────────────────────────────────────────
@@ -98,7 +130,8 @@ export default async function authRoutes(app: FastifyInstance) {
   // Firebase Authentication handles SMS delivery and code entry on the device;
   // the app sends us the resulting ID token and we exchange it for our own
   // tokens. Same outcome as /verify-otp, without needing DLT-approved SMS
-  // templates. /send-otp and /verify-otp stay for existing installs.
+  // templates. Builds that predate /send-otp's "method" answer use only this
+  // route, and newer ones come here whenever /send-otp says "firebase".
   app.post('/phone/firebase', {
     config: {
       rateLimit: { max: 10, timeWindow: '1m' },
