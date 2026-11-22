@@ -8,6 +8,7 @@ import '../../../core/api/api_client.dart';
 import '../../../core/auth/auth_provider.dart';
 import '../../../core/theme/brand.dart';
 import '../services/phone_auth_service.dart';
+import '../services/server_otp_service.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -22,8 +23,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
   bool _otpSent = false;
   bool _loading = false;
-  // Sign up vs Log in is pure framing — /auth/phone/firebase creates the
-  // account on first use either way. Defaults to Sign up for fresh installs.
+  // Sign up vs Log in is pure framing — the API creates the account on first
+  // use either way. Defaults to Sign up for fresh installs.
   bool _isSignup = true;
   String? _error;
   int _resendCountdown = 0;
@@ -33,6 +34,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   // request is a retry of the same verification, not a new one.
   String? _verificationId;
   int? _resendToken;
+
+  // Set while the code on screen was sent by our own server instead: it is
+  // then checked by the API against this number, and Firebase plays no part.
+  String? _serverPhone;
 
   void _startResendTimer(int secs) {
     setState(() => _resendCountdown = secs);
@@ -50,24 +55,66 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       setState(() => _error = 'Enter a valid 10-digit number');
       return;
     }
-    // No fallback to point at any more — if Firebase did not initialise there
-    // is no other way in, so say something the user can actually act on.
-    if (!PhoneAuthService.isAvailable) {
-      setState(() => _error =
-          'Sign-in is unavailable on this build. Please reinstall the latest '
-          'version of the app, or contact the academy for help.');
-      return;
-    }
+    final phoneE164 = '+91$phone';
     setState(() {
       _loading = true;
       _error = null;
     });
+
+    // The server decides how a number is verified: by a code it sends itself,
+    // or on the device with Firebase. The review numbers are the exception.
+    // They exist only inside Firebase, so the server is never asked about them.
+    if (!PhoneAuthService.isFictional(phoneE164)) {
+      try {
+        final delivery = await ServerOtpService.request(phoneE164);
+        if (!mounted) return;
+        if (delivery is SmsDelivery) {
+          _serverPhone = phoneE164;
+          // Nothing of an earlier Firebase attempt applies to this code.
+          _verificationId = null;
+          _resendToken = null;
+          _startResendTimer(delivery.resendAfter);
+          setState(() {
+            _otpSent = true;
+            _loading = false;
+          });
+          return;
+        }
+      } on OtpRefused catch (e) {
+        // This number has asked too often. The server says how long to wait.
+        if (mounted) {
+          setState(() {
+            _error = e.message;
+            _loading = false;
+          });
+        }
+        return;
+      }
+    }
+
+    await _sendOtpWithFirebase(phoneE164);
+  }
+
+  /// Firebase sends the code and checks it on the device. Every build before
+  /// the server could send codes had only this path, and it is unchanged.
+  Future<void> _sendOtpWithFirebase(String phoneE164) async {
+    // If Firebase did not initialise there is no other way in, so say
+    // something the user can actually act on.
+    if (!PhoneAuthService.isAvailable) {
+      setState(() {
+        _error = 'Sign-in is unavailable on this build. Please reinstall the latest '
+            'version of the app, or contact the academy for help.';
+        _loading = false;
+      });
+      return;
+    }
     try {
       await PhoneAuthService.sendCode(
-        phoneE164: '+91$phone',
+        phoneE164: phoneE164,
         resendToken: _resendToken,
         onCodeSent: (verificationId, resendToken) {
           if (!mounted) return;
+          _serverPhone = null;
           _verificationId = verificationId;
           _resendToken = resendToken;
           _startResendTimer(30);
@@ -119,8 +166,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       setState(() => _error = 'Enter the 6-digit OTP');
       return;
     }
+    final serverPhone = _serverPhone;
     final verificationId = _verificationId;
-    if (verificationId == null) {
+    if (serverPhone == null && verificationId == null) {
       setState(() => _error = 'Request a new code and try again.');
       return;
     }
@@ -129,11 +177,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       _error = null;
     });
     try {
-      final idToken = await PhoneAuthService.exchangeSmsCode(
-        verificationId: verificationId,
-        smsCode: otp,
-      );
-      await _completeSignIn(idToken);
+      if (serverPhone != null) {
+        // Our server sent this code, so our server checks it.
+        await _enterApp(await ServerOtpService.verify(phoneE164: serverPhone, code: otp));
+      } else if (verificationId != null) {
+        final idToken = await PhoneAuthService.exchangeSmsCode(
+          verificationId: verificationId,
+          smsCode: otp,
+        );
+        await _completeSignIn(idToken);
+      }
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -150,9 +203,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       '/api/v1/auth/phone/firebase',
       data: {'idToken': idToken},
     );
-    final data = res.data!['data'] as Map<String, dynamic>;
-    final user = AuthUser.fromJson(data['user'] as Map<String, dynamic>);
-    final token = data['accessToken'] as String;
+    await _enterApp(res.data!['data'] as Map<String, dynamic>);
+  }
+
+  /// Both ways of proving a number end with the same answer from our API: an
+  /// access token and the user it belongs to.
+  Future<void> _enterApp(Map<String, dynamic> session) async {
+    final user = AuthUser.fromJson(session['user'] as Map<String, dynamic>);
+    final token = session['accessToken'] as String;
     await ref.read(authProvider.notifier).setAuth(user, token);
     if (mounted) context.go('/home');
   }
@@ -191,7 +249,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           ? 'Cannot reach the server. Check your connection or try Demo Mode below.'
           : 'Cannot reach the server. Check your internet connection and try again.';
     }
-    return e.message ?? 'Something went wrong. Please try again.';
+    return ServerOtpService.describe(e) ?? e.message ?? 'Something went wrong. Please try again.';
   }
 
   @override
@@ -269,11 +327,12 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     const SizedBox(height: 16),
                   ],
 
-                  // Form card. Mobile number is now the only way into the app:
-                  // Firebase verifies the number, so the email + password path
-                  // that stood in while MSG91's DLT registration was blocked is
-                  // gone. Staff and admin still sign in with email, but on the
-                  // web admin panel — /auth/login is untouched.
+                  // Form card. Mobile number is the only way into the app: a
+                  // one-time code proves the number, sent by Firebase or by our
+                  // own server, whichever the server chooses. The email +
+                  // password path that stood in while MSG91's DLT registration
+                  // was blocked is gone. Staff and admin still sign in with
+                  // email, but on the web admin panel — /auth/login is untouched.
                   _GlassCard(
                     child: _otpSent ? _buildOtpStep() : _buildPhoneStep(),
                   ),
@@ -393,13 +452,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
             InkWell(
               // Drop the verification id too: going back usually means the
               // number was wrong, and a resend token from the old number
-              // would be rejected against the new one.
+              // would be rejected against the new one. The same goes for a
+              // code our own server sent to the old number.
               onTap: () => setState(() {
                 _otpSent = false;
                 _error = null;
                 _otpCtrl.clear();
                 _verificationId = null;
                 _resendToken = null;
+                _serverPhone = null;
                 _resendCountdown = 0;
               }),
               borderRadius: BorderRadius.circular(10),
@@ -750,6 +811,8 @@ class _OtpInputState extends State<_OtpInput> {
                 controller: widget.controller,
                 focusNode: _focus,
                 keyboardType: TextInputType.number,
+                // Lets the keyboard offer the code straight from the SMS.
+                autofillHints: const [AutofillHints.oneTimeCode],
                 showCursor: false,
                 enableInteractiveSelection: false,
                 inputFormatters: [

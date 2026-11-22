@@ -37,6 +37,11 @@ class PhoneAuthService {
   /// there would be unable to sign in at all.
   static const _fictionalNumbers = {'+917000000001', '+917000000002'};
 
+  /// Whether [phoneE164] is one of the fictional review numbers above. They
+  /// exist only inside Firebase and can never receive an SMS, so sign-in for
+  /// them always goes through Firebase, whatever the server would choose.
+  static bool isFictional(String phoneE164) => _fictionalNumbers.contains(phoneE164);
+
   /// Sends the verification SMS.
   ///
   /// [onCodeSent] fires once the SMS is on its way; the returned resend token
