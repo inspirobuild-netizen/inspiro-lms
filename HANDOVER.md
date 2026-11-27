@@ -1,4 +1,4 @@
-# Handover — state as of 2026-11-22
+# Handover — state as of 2026-11-27
 
 Snapshot for continuing development on another machine (moving from the
 Windows PC to a Mac). Permanent facts live in `CLAUDE.md`; this file is
@@ -95,7 +95,8 @@ removes it): `e2e-student-journey.mjs` (33 checks), `e2e-crm-fees.mjs`
 segments, refused tokens), `check-one-attempt.mjs` (11), `check-staff-roles.mjs`
 (18: several roles, mentor-only instructors, staff delete),
 `check-ai-limit.mjs` (9: daily AI limit, current-affairs status; one real AI
-call unless `--no-ai`), `check-sms-otp.mjs` (13: the server's own sign-in
+call unless `--no-ai`), `check-staff-edit.mjs` (14: staff details editing and the staff report),
+`check-sms-otp.mjs` (13: the server's own sign-in
 codes, sends no SMS; give it `FB_KEY` and `REVIEW_CODE` to include a Firebase
 sign-in of review demo account B).
 
@@ -293,6 +294,20 @@ deleted "Guest Aspirant" (7000000002) on 17 Nov and again on 20 Nov, taking
 it for a test student. Signing in creates it afresh as "New User", which
 sends the reviewer to the profile step. It was re-created and named again on
 22 Nov. Nothing stops the next deletion.
+
+## Shipped 27 Nov: staff details editing and staff report
+
+API live from commit be8882b (restarted 02:18 UTC); admin live on Vercel.
+
+- The staff page opens with a "Staff details" section, read-only until
+  **Edit details**. Every field can change except the employee ID, including
+  email (the login; the panel asks first), mobile, date of birth and joining
+  date. Another account's email or mobile (last ten digits) is refused.
+- `GET /admin/staff/report.csv` (staff.view, the staff list's filters) gives
+  every matching staff member as CSV. Buttons: **Download report** on the
+  staff list (keeps the filters on screen) and a "Staff details" card on
+  Reports. Each download is audited (`staff.report_downloaded`).
+- Check: `scripts/check-staff-edit.mjs`, 14 against production.
 
 ## Open items
 
