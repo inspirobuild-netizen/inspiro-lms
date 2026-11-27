@@ -29,6 +29,9 @@ export const createStaffSchema = z.object({
 
 export const updateStaffSchema = z.object({
   name: z.string().min(2).max(255).optional(),
+  // Email is the login. Changing it changes how they sign in.
+  email: z.string().trim().toLowerCase().email().max(255).optional(),
+  phone: z.string().regex(phoneRe, 'Enter a valid +91 mobile number').optional(),
   staffRoleIds: z.array(z.string().uuid()).min(1).max(10).optional(),
   staffRoleId: z.string().uuid().optional(),
   branchId: z.string().uuid().nullable().optional(),

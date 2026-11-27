@@ -70,7 +70,7 @@ export default function ReportsPage() {
     <div className="space-y-6">
       <div>
         <h2 className="font-display font-bold text-2xl text-slate-100">Reports</h2>
-        <p className="text-slate-400 text-sm mt-1">Download CSV reports for admissions and the lead pipeline</p>
+        <p className="text-slate-400 text-sm mt-1">Download CSV reports for admissions, staff and the lead pipeline</p>
       </div>
 
       <div>
@@ -94,6 +94,13 @@ export default function ReportsPage() {
             </button>
           </div>
           <ExportCard title="Student verification" description="Full approve/reject/request-changes history" path="/api/v1/crm/reports/verification" filename="verification-report.csv" />
+        </div>
+      </div>
+
+      <div>
+        <h3 className="text-sm font-semibold text-slate-400 uppercase tracking-wide mb-3">Staff</h3>
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <ExportCard title="Staff details" description="Every staff member — roles, branch, contact, dates, status" path="/api/v1/admin/staff/report.csv" filename={`staff-report-${new Date().toISOString().slice(0, 10)}.csv`} />
         </div>
       </div>
 

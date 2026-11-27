@@ -17,6 +17,7 @@ import {
   setStaffStatus,
   resetStaffPassword,
   forceStaffReset,
+  exportStaffCsv,
 } from './staff.service.js';
 import { logAudit } from '../../lib/audit.js';
 import { sendEmail, staffWelcomeEmail } from '../../lib/mailer.js';
@@ -39,6 +40,26 @@ export default async function staffRoutes(app: FastifyInstance) {
       search: q.search?.trim() || undefined,
     });
     return reply.send({ success: true, data: items, meta: { page, limit, total } });
+  });
+
+  // Staff details report: the list's filters, every matching row, as CSV.
+  // It holds personal details, so who downloaded it and with what filters is audited.
+  app.get('/admin/staff/report.csv', { preHandler: [authenticate, requirePermission('staff.view')] }, async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    const uuid = /^[0-9a-f-]{36}$/i;
+    const filter = {
+      staffRoleId: q.staffRoleId && uuid.test(q.staffRoleId) ? q.staffRoleId : undefined,
+      branchId: q.branchId && uuid.test(q.branchId) ? q.branchId : undefined,
+      isActive: q.isActive === 'true' ? true : q.isActive === 'false' ? false : undefined,
+      search: q.search?.trim().slice(0, 100) || undefined,
+    };
+    const csv = await exportStaffCsv(filter);
+    await logAudit(req, { action: 'staff.report_downloaded', entityType: 'staff', meta: { ...filter, rows: csv.split('\r\n').length - 2 } });
+    const today = new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10);
+    return reply
+      .header('Content-Type', 'text/csv; charset=utf-8')
+      .header('Content-Disposition', `attachment; filename="staff-report-${today}.csv"`)
+      .send(csv);
   });
 
   app.get('/admin/staff/:id', { preHandler: [authenticate, requirePermission('staff.view')] }, async (req, reply) => {
@@ -66,7 +87,8 @@ export default async function staffRoutes(app: FastifyInstance) {
       return reply.status(400).send({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid input', details: parsed.error.flatten() } });
     }
     const staff = await updateStaff(id, parsed.data);
-    await logAudit(req, { action: 'staff.updated', entityType: 'staff', entityId: id });
+    // Which fields changed, never their values: enough to answer "who changed this email".
+    await logAudit(req, { action: 'staff.updated', entityType: 'staff', entityId: id, meta: { fields: Object.keys(parsed.data) } });
     return reply.send({ success: true, data: staff });
   });
 

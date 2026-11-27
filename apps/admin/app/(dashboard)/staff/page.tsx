@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { createApiClient, ApiError } from '@/lib/api';
+import { createApiClient, ApiError, downloadFile } from '@/lib/api';
 import { useAuthStore } from '@/lib/auth';
 import { DataTable, Pagination, type Column } from '@/components/shared/data-table';
 import { Badge } from '@/components/ui/badge';
@@ -58,6 +58,25 @@ export default function StaffPage() {
     enabled: !!accessToken,
   });
 
+  const toast = useToast();
+  const [downloading, setDownloading] = useState(false);
+  // The report follows the filters on screen: all staff, one role, active only…
+  async function downloadReport() {
+    const p = new URLSearchParams();
+    if (debounced) p.set('search', debounced);
+    if (roleFilter) p.set('staffRoleId', roleFilter);
+    if (statusFilter) p.set('isActive', statusFilter);
+    const qs = p.toString();
+    setDownloading(true);
+    try {
+      await downloadFile(`/api/v1/admin/staff/report.csv${qs ? `?${qs}` : ''}`, `staff-report-${new Date().toISOString().slice(0, 10)}.csv`, accessToken);
+    } catch {
+      toast('Could not download the staff report', 'error');
+    } finally {
+      setDownloading(false);
+    }
+  }
+
   const columns: Column<StaffRow>[] = [
     { key: 'name', header: 'Staff', render: (s) => (
       <Link href={`/staff/${s.id}`} className="block group">
@@ -70,8 +89,8 @@ export default function StaffPage() {
     { key: 'status', header: 'Status', width: 'w-24', render: (s) => (
       <Badge variant={s.isActive ? 'success' : 'slate'}>{s.isActive ? 'Active' : 'Disabled'}</Badge>
     ) },
-    { key: 'actions', header: '', width: 'w-20', render: (s) => (
-      <Link href={`/staff/${s.id}`}><Button variant="outline" size="sm">Manage</Button></Link>
+    { key: 'actions', header: '', width: 'w-28', render: (s) => (
+      <Link href={`/staff/${s.id}`}><Button variant="outline" size="sm">View / Edit</Button></Link>
     ) },
   ];
 
@@ -82,7 +101,10 @@ export default function StaffPage() {
           <h2 className="font-display font-bold text-2xl text-slate-100">Staff Management</h2>
           <p className="text-slate-400 text-sm mt-1">{data?.meta?.total ?? 0} staff members</p>
         </div>
-        <AddStaffButton roles={roles.data?.data ?? []} onCreated={() => void qc.invalidateQueries({ queryKey: ['admin', 'staff'] })} />
+        <div className="flex gap-2">
+          <Button variant="outline" loading={downloading} onClick={() => void downloadReport()}>Download report</Button>
+          <AddStaffButton roles={roles.data?.data ?? []} onCreated={() => void qc.invalidateQueries({ queryKey: ['admin', 'staff'] })} />
+        </div>
       </div>
 
       <div className="flex flex-wrap gap-3">

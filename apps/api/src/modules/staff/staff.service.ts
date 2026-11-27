@@ -1,4 +1,4 @@
-import { and, count, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm';
 import { db } from '../../lib/db.js';
 import { users, staffProfiles, staffRoles, staffMemberRoles, branches } from '../../../drizzle/schema.js';
 import { hashPassword } from '../../lib/password.js';
@@ -12,7 +12,7 @@ function err(msg: string, statusCode: number, code: string) {
 
 // Columns that live on `users` vs `staff_profiles`. Roles are handled apart:
 // they live in staff_member_roles, with the main one mirrored on users.
-const USER_FIELDS = ['name', 'branchId'] as const;
+const USER_FIELDS = ['name', 'branchId', 'email', 'phone'] as const;
 const ROLE_FIELDS = ['staffRoleId', 'staffRoleIds'];
 
 type RoleRef = { id: string; name: string; slug: string };
@@ -195,6 +195,22 @@ export async function createStaff(input: CreateStaffInput) {
 export async function updateStaff(id: string, input: UpdateStaffInput) {
   const current = await getStaffById(id); // 404 if not a staff member
 
+  // Email and mobile belong to one account each. A clash with anyone else,
+  // student or staff, is refused before anything is written.
+  if (input.email !== undefined && input.email !== current.email) {
+    const [taken] = await db.select({ id: users.id }).from(users).where(and(eq(users.email, input.email), ne(users.id, id))).limit(1);
+    if (taken) throw err('Another account already uses this email', 409, 'EMAIL_EXISTS');
+  }
+  if (input.phone !== undefined && input.phone !== current.phone) {
+    const last10 = input.phone.slice(-10);
+    const [taken] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(sql`right(regexp_replace(${users.phone}, '[^0-9]', '', 'g'), 10) = ${last10}`, ne(users.id, id)))
+      .limit(1);
+    if (taken) throw err('Another account already uses this mobile number', 409, 'PHONE_EXISTS');
+  }
+
   const userPatch: Record<string, unknown> = {};
   const profilePatch: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(input)) {
@@ -217,7 +233,15 @@ export async function updateStaff(id: string, input: UpdateStaffInput) {
     await db.update(users).set({ ...userPatch, updatedAt: new Date() }).where(eq(users.id, id));
   }
   if (Object.keys(profilePatch).length) {
-    await db.update(staffProfiles).set({ ...profilePatch, updatedAt: new Date() }).where(eq(staffProfiles.userId, id));
+    const updated = await db
+      .update(staffProfiles)
+      .set({ ...profilePatch, updatedAt: new Date() })
+      .where(eq(staffProfiles.userId, id))
+      .returning({ id: staffProfiles.id });
+    // An account made before staff profiles existed has no row to update.
+    if (updated.length === 0) {
+      await db.insert(staffProfiles).values({ userId: id, employeeId: await nextEmployeeId(), ...profilePatch });
+    }
   }
 
   return getStaffById(id);
@@ -242,4 +266,79 @@ export async function resetStaffPassword(id: string, newPassword: string) {
 export async function forceStaffReset(id: string) {
   await getStaffById(id);
   await redis.set(`forcereset:${id}`, '1'); // no expiry — cleared on next password change
+}
+
+// ── Staff details report (CSV) ────────────────────────────────────────────────
+
+export type StaffReportFilter = { staffRoleId?: string; branchId?: string; isActive?: boolean; search?: string };
+
+/**
+ * One cell of the report. Spreadsheets run a cell that starts with = + - @ as
+ * a formula, so those get a leading apostrophe; and a cell with a comma, quote
+ * or line break is quoted.
+ */
+export function cell(v: string | number | null | undefined): string {
+  if (v === null || v === undefined) return '';
+  let s = String(v);
+  if (/^[=+\-@]/.test(s)) s = `'${s}`;
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+/**
+ * "+919876543210" as "98765 43210", under a "(+91)" heading. The space keeps a
+ * spreadsheet from turning it into a number, and there is no leading "+" for
+ * it to read as a formula.
+ */
+export function readablePhone(p: string | null | undefined): string {
+  const d = (p ?? '').replace(/\D/g, '');
+  if (d.length < 10) return p ?? '';
+  const ten = d.slice(-10);
+  return `${ten.slice(0, 5)} ${ten.slice(5)}`;
+}
+
+function day(v: string | Date | null | undefined): string {
+  if (!v) return '';
+  const d = typeof v === 'string' ? new Date(`${v.slice(0, 10)}T00:00:00Z`) : v;
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+}
+
+/** Every staff member matching the same filters as the staff list, as CSV. */
+export async function exportStaffCsv(filter: StaffReportFilter): Promise<string> {
+  const conds = [eq(users.role, 'staff')];
+  if (filter.staffRoleId) {
+    conds.push(or(
+      eq(users.staffRoleId, filter.staffRoleId),
+      inArray(users.id, db.select({ id: staffMemberRoles.userId }).from(staffMemberRoles).where(eq(staffMemberRoles.staffRoleId, filter.staffRoleId))),
+    )!);
+  }
+  if (filter.branchId) conds.push(eq(users.branchId, filter.branchId));
+  if (filter.isActive !== undefined) conds.push(eq(users.isActive, filter.isActive));
+  if (filter.search) {
+    const q = `%${filter.search}%`;
+    conds.push(or(ilike(users.name, q), ilike(users.email, q), ilike(users.phone, q), ilike(staffProfiles.employeeId, q))!);
+  }
+
+  const rows = await withRoles(
+    await db
+      .select(staffSelect)
+      .from(users)
+      .leftJoin(staffProfiles, eq(staffProfiles.userId, users.id))
+      .leftJoin(staffRoles, eq(staffRoles.id, users.staffRoleId))
+      .leftJoin(branches, eq(branches.id, users.branchId))
+      .where(and(...conds))
+      .orderBy(asc(staffProfiles.employeeId), asc(users.name)),
+  );
+
+  const headers = [
+    'Employee ID', 'Name', 'Roles', 'Designation', 'Department', 'Branch', 'Status',
+    'Email (login)', 'Mobile (+91)', 'WhatsApp (+91)', 'Gender', 'Date of birth', 'Joining date', 'Added on',
+    'Address', 'Notes',
+  ];
+  const lines = rows.map((r) => [
+    r.employeeId, r.name, r.staffRoles.map((x) => x.name).join(' / '), r.designation, r.department, r.branchName,
+    r.isActive ? 'Active' : 'Disabled', r.email, readablePhone(r.phone), readablePhone(r.whatsapp), r.gender ? r.gender[0]!.toUpperCase() + r.gender.slice(1) : '',
+    day(r.dob), day(r.joiningDate), day(r.createdAt), r.address?.replace(/\s*\n\s*/g, ', '), r.notes,
+  ].map(cell).join(','));
+  // The byte-order mark makes Excel read Malayalam and other non-English names correctly.
+  return '\uFEFF' + [headers.join(','), ...lines].join('\r\n') + '\r\n';
 }

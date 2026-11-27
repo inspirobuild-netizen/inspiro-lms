@@ -86,6 +86,8 @@ export default function StaffDetailPage() {
         <Badge variant={staff.isActive ? 'success' : 'slate'}>{staff.isActive ? 'Active' : 'Disabled'}</Badge>
       </div>
 
+      <EditForm staff={staff} roles={roles.data?.data ?? []} branches={branches.data?.data ?? []} onSaved={() => { toast('Staff details saved', 'success'); void qc.invalidateQueries({ queryKey: ['admin', 'staff', id] }); void invalidate(); }} />
+
       {/* Actions */}
       <div className="rounded-2xl border border-white/8 bg-surface-1 p-5">
         <h3 className="font-semibold text-slate-200 mb-3 text-sm">Login & security</h3>
@@ -120,8 +122,6 @@ export default function StaffDetailPage() {
           <Button variant="destructive" size="sm" onClick={() => setDeleteOpen(true)}>Delete staff member</Button>
         </div>
       )}
-
-      <EditForm staff={staff} roles={roles.data?.data ?? []} branches={branches.data?.data ?? []} onSaved={() => { toast('Profile updated', 'success'); void qc.invalidateQueries({ queryKey: ['admin', 'staff', id] }); void invalidate(); }} />
 
       <ResetPasswordModal open={resetOpen} staffId={id} onClose={() => setResetOpen(false)} onDone={() => { setResetOpen(false); toast('Password reset — new credentials emailed', 'success'); }} />
       <DeleteStaffModal
@@ -225,64 +225,118 @@ function DeleteStaffModal({ open, staff, onClose, onDeleted }: { open: boolean; 
   );
 }
 
+/** "+919876543210" or "9876543210" as the ten digits the form shows after +91. */
+function tenDigits(phone: string | null): string {
+  return (phone ?? '').replace(/\D/g, '').slice(-10);
+}
+
+function dateOnly(v: string | null): string {
+  return v ? v.slice(0, 10) : '';
+}
+
 function EditForm({ staff, roles, branches, onSaved }: { staff: Staff; roles: RoleOpt[]; branches: BranchOpt[]; onSaved: () => void }) {
   const { accessToken } = useAuthStore();
   const api = createApiClient(accessToken);
+  const confirm = useConfirm();
+  const initialRoles = staff.staffRoles?.length ? staff.staffRoles.map((r) => r.id) : staff.staffRoleId ? [staff.staffRoleId] : [];
+  const initial = {
+    name: staff.name, email: staff.email ?? '', phone: tenDigits(staff.phone), branchId: staff.branchId ?? '',
+    designation: staff.designation ?? '', department: staff.department ?? '', whatsapp: staff.whatsapp ?? '',
+    gender: staff.gender ?? '', dob: dateOnly(staff.dob), joiningDate: dateOnly(staff.joiningDate),
+    address: staff.address ?? '', notes: staff.notes ?? '',
+  };
+  const [editing, setEditing] = useState(false);
   // Main role first, as the API returns them; an account from before roles
   // could be combined has just the one.
-  const [roleIds, setRoleIds] = useState<string[]>(
-    staff.staffRoles?.length ? staff.staffRoles.map((r) => r.id) : staff.staffRoleId ? [staff.staffRoleId] : [],
-  );
-  const [f, setF] = useState({
-    name: staff.name, branchId: staff.branchId ?? '',
-    designation: staff.designation ?? '', department: staff.department ?? '', whatsapp: staff.whatsapp ?? '',
-    gender: staff.gender ?? '', address: staff.address ?? '', notes: staff.notes ?? '',
-  });
+  const [roleIds, setRoleIds] = useState<string[]>(initialRoles);
+  const [f, setF] = useState(initial);
   const [error, setError] = useState<string | null>(null);
   const set = (k: keyof typeof f) => (v: string) => setF((s) => ({ ...s, [k]: v }));
 
+  const emailOk = /^\S+@\S+\.\S+$/.test(f.email.trim());
+  const phoneOk = /^[6-9]\d{9}$/.test(f.phone);
+  const valid = f.name.trim().length >= 2 && emailOk && phoneOk && roleIds.length > 0;
+  const emailChanged = f.email.trim().toLowerCase() !== (staff.email ?? '').toLowerCase();
+
   const save = useMutation({
     mutationFn: () => api.patch(`/api/v1/admin/staff/${staff.id}`, {
-      name: f.name.trim(), staffRoleIds: roleIds, branchId: f.branchId || null,
+      name: f.name.trim(), email: f.email.trim(), phone: `+91${f.phone}`,
+      staffRoleIds: roleIds, branchId: f.branchId || null,
       designation: f.designation.trim() || null, department: f.department.trim() || null,
-      whatsapp: f.whatsapp.trim() || null, gender: f.gender || undefined, address: f.address.trim() || null, notes: f.notes.trim() || null,
+      whatsapp: f.whatsapp.trim() || null, gender: f.gender || undefined,
+      dob: f.dob || null, joiningDate: f.joiningDate || null,
+      address: f.address.trim() || null, notes: f.notes.trim() || null,
     }),
-    onSuccess: onSaved,
+    onSuccess: () => { setEditing(false); setError(null); onSaved(); },
     onError: (e) => setError(e instanceof ApiError ? e.message : 'Failed to save'),
   });
 
+  async function onSave() {
+    if (emailChanged && !(await confirm({
+      title: 'Change their login email?',
+      message: `${staff.name} will sign in with ${f.email.trim().toLowerCase()} from now on. Their password stays the same.`,
+      confirmLabel: 'Change email',
+    }))) return;
+    save.mutate();
+  }
+
+  function onCancel() {
+    setF(initial); setRoleIds(initialRoles); setError(null); setEditing(false);
+  }
+
+  const off = !editing;
   return (
     <div className="rounded-2xl border border-white/8 bg-surface-1 p-5">
-      <h3 className="font-semibold text-slate-200 mb-4 text-sm">Profile</h3>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <div className="flex items-center justify-between mb-4">
+        <h3 className="font-semibold text-slate-200 text-sm">Staff details</h3>
+        {!editing && <Button variant="outline" size="sm" onClick={() => setEditing(true)}>Edit details</Button>}
+      </div>
+      <fieldset disabled={off} className="grid grid-cols-1 sm:grid-cols-2 gap-4 [&_:disabled]:opacity-100 [&_:disabled]:cursor-default">
         <Field label="Full name"><Input value={f.name} onChange={(e) => set('name')(e.target.value)} /></Field>
+        <Field label="Employee ID"><Input value={staff.employeeId ?? ''} disabled readOnly /></Field>
+        <Field label="Email (login)">
+          <Input type="email" value={f.email} onChange={(e) => set('email')(e.target.value)} />
+          {editing && f.email.length > 0 && !emailOk && <p className="text-xs text-amber-400 mt-1">Enter a valid email address</p>}
+        </Field>
+        <Field label="Mobile number">
+          <div className="flex gap-2">
+            <span className="flex items-center px-3 h-10 rounded-xl bg-surface-2 border border-white/10 text-slate-400 text-sm select-none">+91</span>
+            <Input value={f.phone} inputMode="numeric" onChange={(e) => set('phone')(e.target.value.replace(/\D/g, '').slice(-10))} className="flex-1" />
+          </div>
+          {editing && !phoneOk && <p className="text-xs text-amber-400 mt-1">Enter 10 digits, starting with 6-9</p>}
+        </Field>
         <Field label="Branch">
           <Select value={f.branchId} onChange={(e) => set('branchId')(e.target.value)}>
             <option value="">— None —</option>
             {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
           </Select>
         </Field>
+        <Field label="WhatsApp"><Input value={f.whatsapp} onChange={(e) => set('whatsapp')(e.target.value)} /></Field>
         <Field label="Designation"><Input value={f.designation} onChange={(e) => set('designation')(e.target.value)} /></Field>
         <Field label="Department"><Input value={f.department} onChange={(e) => set('department')(e.target.value)} /></Field>
-        <Field label="WhatsApp"><Input value={f.whatsapp} onChange={(e) => set('whatsapp')(e.target.value)} /></Field>
         <Field label="Gender">
           <Select value={f.gender} onChange={(e) => set('gender')(e.target.value)}>
             <option value="">—</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option>
           </Select>
         </Field>
-        <div className="col-span-2">
+        <Field label="Date of birth"><Input type="date" value={f.dob} onChange={(e) => set('dob')(e.target.value)} /></Field>
+        <Field label="Joining date"><Input type="date" value={f.joiningDate} onChange={(e) => set('joiningDate')(e.target.value)} /></Field>
+        <div className="sm:col-span-2">
           <Field label="Roles (tick every role this person holds)">
             <RolePicker roles={roles} selected={roleIds} onChange={setRoleIds} />
           </Field>
-          {roleIds.length === 0 && <p className="text-xs text-amber-400 mt-1">Choose at least one role.</p>}
+          {editing && roleIds.length === 0 && <p className="text-xs text-amber-400 mt-1">Choose at least one role.</p>}
         </div>
-        <div className="col-span-2"><Field label="Address"><Textarea rows={2} value={f.address} onChange={(e) => set('address')(e.target.value)} /></Field></div>
-        <div className="col-span-2"><Field label="Notes"><Textarea rows={2} value={f.notes} onChange={(e) => set('notes')(e.target.value)} /></Field></div>
-      </div>
+        <div className="sm:col-span-2"><Field label="Address"><Textarea rows={2} value={f.address} onChange={(e) => set('address')(e.target.value)} /></Field></div>
+        <div className="sm:col-span-2"><Field label="Notes"><Textarea rows={2} value={f.notes} onChange={(e) => set('notes')(e.target.value)} /></Field></div>
+      </fieldset>
       {error && <p className="text-sm text-rose-400 mt-3">{error}</p>}
-      <div className="flex justify-end pt-4">
-        <Button loading={save.isPending} disabled={roleIds.length === 0} onClick={() => save.mutate()}>Save changes</Button>
-      </div>
+      {editing && (
+        <div className="flex justify-end gap-2 pt-4">
+          <Button variant="ghost" onClick={onCancel} disabled={save.isPending}>Cancel</Button>
+          <Button loading={save.isPending} disabled={!valid} onClick={() => void onSave()}>Save changes</Button>
+        </div>
+      )}
     </div>
   );
 }

@@ -4,6 +4,7 @@ import { istDay, startOfIstDay } from '../lib/ist.js';
 import { newsSource, withinBudget } from '../modules/doubts/doubts.service.js';
 import { SETTING_DEFAULTS, SETTING_SCHEMAS } from '../modules/settings/settings.service.js';
 import { createStaffSchema, updateStaffSchema } from '../modules/staff/staff.schema.js';
+import { cell, readablePhone } from '../modules/staff/staff.service.js';
 
 describe('mergePermissions', () => {
   it('gives someone with several roles everything any of them grants, once', () => {
@@ -35,6 +36,40 @@ describe('staff role selection', () => {
   it('lets an edit leave the roles alone, but not empty them', () => {
     expect(updateStaffSchema.safeParse({ name: 'Asha N' }).success).toBe(true);
     expect(updateStaffSchema.safeParse({ staffRoleIds: [] }).success).toBe(false);
+  });
+});
+
+describe('editing staff details', () => {
+  it('lets email and mobile be changed, and checks them as strictly as when adding staff', () => {
+    expect(updateStaffSchema.safeParse({ email: 'New.Name@Inspiro.in ' }).data?.email).toBe('new.name@inspiro.in');
+    expect(updateStaffSchema.safeParse({ phone: '+919876543210' }).success).toBe(true);
+    for (const bad of ['9876543210', '+915876543210', '+91987654321', '+9198765432100']) {
+      expect(updateStaffSchema.safeParse({ phone: bad }).success).toBe(false);
+    }
+    expect(updateStaffSchema.safeParse({ email: 'not-an-email' }).success).toBe(false);
+  });
+
+  it('lets dates be set and cleared', () => {
+    expect(updateStaffSchema.safeParse({ dob: '1990-04-12', joiningDate: '2024-06-01' }).success).toBe(true);
+    expect(updateStaffSchema.safeParse({ dob: null, joiningDate: null }).success).toBe(true);
+    expect(updateStaffSchema.safeParse({ dob: '12/04/1990' }).success).toBe(false);
+  });
+});
+
+describe('staff report cells', () => {
+  it('keeps spreadsheet formulas and separators harmless', () => {
+    expect(cell('=HYPERLINK("x")')).toBe(`"'=HYPERLINK(""x"")"`);
+    expect(cell('-5')).toBe("'-5");
+    expect(cell('Kozhikode, Kerala')).toBe('"Kozhikode, Kerala"');
+    expect(cell(null)).toBe('');
+    expect(cell('Priya Nair')).toBe('Priya Nair');
+  });
+
+  it('writes mobile numbers so a spreadsheet keeps them as text', () => {
+    expect(readablePhone('+919876543210')).toBe('98765 43210');
+    expect(readablePhone('9876543210')).toBe('98765 43210');
+    expect(cell(readablePhone('+919876543210'))).toBe('98765 43210');
+    expect(readablePhone('12345')).toBe('12345');
   });
 });
 
